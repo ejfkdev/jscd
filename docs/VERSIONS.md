@@ -1721,3 +1721,31 @@ clap 的 debug_assert 直接 panic（默认 `jscd <INPUT>` 形态绕过了它）
 修正后：5000 个模块、300 个顶层变量的 webpack 形态 bundle，反编译产物与原代码 stdout
 **逐字一致**（5531）。80 变量的小 fixture 也已入库（`tests/fixtures/jsc/largescope.jsc`），
 防止布局再次回退。`cargo test` 67 条、32 线全矩阵不变。
+
+## 21. issue #4 续：真实生产包（Electron 37 / V8 13.8）大文件能跑且快（0.3.4，2026-12-05）
+
+报告人提供了真实生产包（6.95 MB、12,735 函数、最大单函数 145,655 字节）。v0.3.3 仍失败：
+裸跑 391 s 后 `unbalanced bracket`、0 字节；`--continue-on-error` 也救不回（门禁是整份的）。
+
+### 三个根因与修复
+
+1. **整份门禁把一切清零**：12,735 个函数里只有 ~50 个 reconstruction 不完整（括号不配平，
+   或类方法丢了 async 标记导致 `await` 落在非 async 里），其余 12,685 个完好。旧逻辑一个坏
+   函数 → 整份 `syntax_check` 失败 → 0 字节。改为**逐函数结构 + 语义门禁**：单个函数产物
+   不配平、或有真实 `await`/`yield` 却无对应 `async`/生成器标记时，降级为带注释的占位壳
+   （`function name(){ /* [jscd] … body omitted */ }`），其余照常输出，stderr 汇报占位数。
+   透明降级、不静默猜。真实包现在默认路径 rc=0、`node --check` 通过、17.7 MB 产物、50 占位。
+2. **`prune_dead_phis` 是 O(phis×lines)**：对每个 phi 都全量扫所有行，14.5 MB 文本上耗 272 s。
+   改成单遍 `tally_phis` 统计所有 phi 出现次数（边界口径与 `count_ident` 一致）→ **2.6 s**。
+   `opt::optimize` 整体 280 s → 8.5 s；真实包总耗时 **391 s → ~83 s**。
+3. **async header 安全网**：13.8 的 await 是 `InvokeIntrinsic [_AsyncFunctionAwait]`，某些形态
+   （await 落在 try/loop 内、类方法）会让 plan_async 漏判，body 渲染了 await 而 header 丢 async。
+   header 发射前只要指令流有确凿 await 证据就补 `async`。
+
+### 验证
+
+- 真实包六个文件全部默认路径 rc=0、`node --check` 通过；其余五个 0 占位、字节数与报告逐一吻合。
+- 32 线 × 36 fixture 全矩阵不变；新增 `await_yield_marked` / `tally_phis` / `prune_dead_phis` 单测。
+- 顺带修新版 cargo 的 `redundant_homepage` lint（移除 Cargo.toml 的 homepage）。
+
+注：报告人包内含第三方硬编码密钥，调试产物仅留本地、未入库、未公开。

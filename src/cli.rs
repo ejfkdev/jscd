@@ -1239,7 +1239,64 @@ pub fn syntax_check(src: &str) -> Result<(), String> {
 }
 
 /// 括号/花括号/方括号配平（启发式：跳过字符串与注释，不识别正则字面量）。
-fn bracket_balance(src: &str) -> Result<(), String> {
+/// 语义一致性（降级判据）：产物里出现真实的 `await` 却没有 `async` 标记，
+/// 或出现真实的 `yield` 却没有生成器/async 标记 → 该函数发射不完整。
+/// 跳过字符串与注释，避免把字面量里的 "await" 误判。保守：只在确凿不一致时返回 false。
+pub(crate) fn await_yield_marked(src: &str) -> bool {
+    let mut has_await = false;
+    let mut has_yield = false;
+    let mut has_async = false;
+    let mut has_star = false;
+    let mut in_str: Option<char> = None;
+    let mut lc = false;
+    let mut bc = false;
+    let mut prev = '\0';
+    let mut word = String::new();
+    let flush = |w: &str, ha: &mut bool, hy: &mut bool, hs: &mut bool| {
+        match w {
+            "await" => *ha = true,
+            "yield" => *hy = true,
+            "async" => *hs = true,
+            _ => {}
+        }
+    };
+    for c in src.chars() {
+        if lc {
+            if c == '\n' { lc = false; }
+            prev = c; continue;
+        }
+        if bc {
+            if prev == '*' && c == '/' { bc = false; }
+            prev = c; continue;
+        }
+        if let Some(q) = in_str {
+            if c == q && prev != '\\' { in_str = None; }
+            prev = c; continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            if !word.is_empty() { flush(&word, &mut has_await, &mut has_yield, &mut has_async); word.clear(); }
+            in_str = Some(c);
+        } else if c == '/' && prev == '/' {
+            if !word.is_empty() { flush(&word, &mut has_await, &mut has_yield, &mut has_async); word.clear(); }
+            lc = true;
+        } else if c == '*' && prev == '/' {
+            if !word.is_empty() { flush(&word, &mut has_await, &mut has_yield, &mut has_async); word.clear(); }
+            bc = true;
+        } else if c.is_alphanumeric() || c == '_' || c == '$' {
+            word.push(c);
+        } else {
+            if !word.is_empty() { flush(&word, &mut has_await, &mut has_yield, &mut has_async); word.clear(); }
+            if c == '*' { has_star = true; }
+        }
+        prev = c;
+    }
+    if !word.is_empty() { flush(&word, &mut has_await, &mut has_yield, &mut has_async); }
+    if has_await && !has_async { return false; }
+    if has_yield && !has_async && !has_star { return false; }
+    true
+}
+
+pub(crate) fn bracket_balance(src: &str) -> Result<(), String> {
     let mut depth = (0i32, 0i32, 0i32); // (), {}, []
     let mut in_str: Option<char> = None;
     let mut in_line_comment = false;
@@ -1329,6 +1386,21 @@ fn emit(common: &Common, text: &str, json: &str, want_json: bool) -> Result<(), 
 mod tests {
     use super::*;
     use crate::tables::Identified;
+
+    #[test]
+    fn await_yield_marking_detects_unmarked_suspend() {
+        // 合法：无挂起 / async 标了 / 生成器标了 / 挂起在字符串里
+        assert!(await_yield_marked("function f(){ return 1; }"));
+        assert!(await_yield_marked("async function f(){ let x = await g(); }"));
+        assert!(await_yield_marked("function* f(){ yield 1; }"));
+        assert!(await_yield_marked("async function* f(){ yield 1; await g(); }"));
+        assert!(await_yield_marked("function f(){ return \"await x\"; }"));
+        assert!(await_yield_marked("function f(){ // await x\n return 1; }"));
+        // 非法：有真实 await/yield 却没有对应标记（类方法丢 async 的真实形态）
+        assert!(!await_yield_marked("function f(){ let x = await g(); }"));
+        assert!(!await_yield_marked("function f(){ yield 1; }"));
+        assert!(!await_yield_marked("var C = class { m(){ let x = await g(); } };"));
+    }
 
     fn ident(v8: &'static str, conf: &'static str) -> Identified {
         Identified {

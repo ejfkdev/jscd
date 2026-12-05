@@ -1,19 +1,23 @@
 **jscd @VERSION@** — reverse bytenode-compiled `.jsc` (V8 code cache) back to JavaScript.
 Static parsing: no patched V8, no Node runtime, no subprocesses.
 
-### What's new in 0.3.3
+### What's new in 0.3.4
 
-- **Large bundles now decompile correctly, not just quickly.** Scopes with 75+ context-local
-  names use V8's `NameToIndexHashTable`; jscd read its capacity and entry slots at the wrong
-  offsets, so large module bundles produced `__ctx.ctxN` placeholders and `ReferenceError`s at run
-  time. The hash-table layout is fixed, including `Repeat(undefined)` empty slots. A webpack-shaped
-  synthetic bundle (5,000 modules, 300 top-level variables) now produces output whose stdout is
-  byte-identical to the original program.
-- A new 80-variable fixture (`tests/fixtures/jsc/largescope.jsc`) guards the hash-table path.
-- 0.3.2's huge-function speedup and `--skip-oversized` / `--continue-on-error` options are included:
-  back edges/jump targets are computed once per function (465 KB function: 35.2 s → 2.34 s).
+- **Real production bundles now decompile successfully.** On a real Electron 37 / V8 13.8 app
+  (6.95 MB, 12,735 functions), v0.3.3 still produced 0 bytes: a handful of functions with
+  incomplete reconstruction tripped the whole-file syntax gate and discarded everything.
+  jscd now validates **each function** structurally (bracket balance) and semantically
+  (`await`/`yield` must carry `async`/generator marking); an incomplete function is emitted as a
+  clearly-commented stub while the rest are kept. That bundle now yields **12,685 intact functions**
+  (50 stubs), passes `node --check`, and the other five files are unchanged. Reported in
+  [issue #4](https://github.com/ejfkdev/jscd/issues/4).
+- **~4.7× faster on large files.** `prune_dead_phis` rescanned every line for each phi variable
+  (O(phis×lines), 272 s on a 14.5 MB output); it now tallies all phi occurrences in a single pass
+  (2.6 s). Total time on the real bundle dropped from **391 s to ~83 s**.
+- **async header safety net** for V8 13.8 shapes where `await` sits inside try/loop or class
+  methods and the async flag was missed.
 - Verified: **1,144 pass / 0 fail / 8 skip** across 32 Node lines × 36 fixtures plus **160 whole
-  scripts**, 67 cargo tests, clippy clean.
+  scripts**, 70 cargo tests, clippy clean.
 
 ### Install
 

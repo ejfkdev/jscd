@@ -386,20 +386,32 @@ pub fn optimize(text: &str) -> String {
         }
     };
     dump("in", &lines);
+    let tm = std::env::var("JSCD_TIME").is_ok();
+    let mut tick = std::time::Instant::now();
+    let lap = |name: &str, t: &mut std::time::Instant| {
+        if tm { eprintln!("[opt-time] {name}: {:?}", t.elapsed()); }
+        *t = std::time::Instant::now();
+    };
     prune_dead_temps(&mut lines);
+    lap("prune_dead_temps", &mut tick);
     optimize_once(&mut lines);
+    lap("optimize_once", &mut tick);
     dump("after optimize_once", &lines);
     // ⑧ 死 phi 清理（它挡着 ⑦ 的扫描路径）
     prune_dead_phis(&mut lines);
+    lap("prune_dead_phis", &mut tick);
     dump("after prune_dead_phis", &lines);
     // ⑦ 表达式重建：把"算进寄存器、随后只读一次"的赋值并回调用点
     //    （`r2 = console; r3 = greet("world"); r2.log(r3);` → `console.log(greet("world"))`）
     rebuild_calls(&mut lines);
+    lap("rebuild_calls", &mut tick);
     dump("after rebuild_calls", &lines);
     prune_decls(&mut lines);
+    lap("prune_decls", &mut tick);
     dump("after prune_decls", &lines);
     // ⑤ 空声明 + 之后的一次赋值 → 声明器初始化（给 AST 层铺路；本身也是可读性提升）
     bind_declarators(&mut lines);
+    lap("bind_declarators", &mut tick);
     dump("after bind_declarators", &lines);
     if dbg {
         eprintln!("[opt] input was:\n{}", text);
@@ -650,6 +662,31 @@ fn count_ident(text: &str, name: &str) -> usize {
     n
 }
 
+/// 单遍统计一行里所有 `phiN` 标识符的出现次数（边界口径与 count_ident 一致）。
+/// 死 phi 清理用它一次性 tally 全部行，避免对每个 phi 都全量扫描（O(phis×lines)）。
+fn tally_phis(text: &str, counts: &mut HashMap<usize, usize>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"phi") {
+            let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+            let mut j = i + 3;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let after_ok = j >= bytes.len() || !is_ident_byte(bytes[j]);
+            if before_ok && after_ok && j > i + 3 {
+                if let Ok(id) = text[i + 3..j].parse::<usize>() {
+                    *counts.entry(id).or_default() += 1;
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// 是不是 `phiN`（反编译器的分支汇合簿记名）。
 fn phi_name(s: &str) -> Option<usize> {
     let n = s.strip_prefix("phi")?;
@@ -694,14 +731,16 @@ fn prune_dead_phis(lines: &mut Vec<String>) {
         if stores.is_empty() && decl_lines.is_empty() {
             return;
         }
-        // 读次数：出现次数 − 自己的赋值行 − 声明行
+        // 读次数：出现次数 − 自己的赋值行 − 声明行。
+        // 全部 phi 的出现次数单遍 tally（旧实现对每个 phi 全量扫所有行 → 大文件 O(phis×lines)）。
+        let mut total_counts: HashMap<usize, usize> = HashMap::new();
+        for l in lines.iter() {
+            tally_phis(l, &mut total_counts);
+        }
         let mut dead: HashSet<usize> = HashSet::new();
         for (p, rows) in &stores {
             let name = format!("phi{p}");
-            let mut total = 0usize;
-            for l in lines.iter() {
-                total += count_ident(l, &name);
-            }
+            let total = total_counts.get(p).copied().unwrap_or(0);
             let own: usize = rows
                 .iter()
                 .map(|i| count_ident(&lines[*i], &name))
@@ -1447,6 +1486,33 @@ fn prune_decls(lines: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phi_tally_matches_count_ident() {
+        // 单遍 tally 与逐名 count_ident 口径必须一致（含边界：phi5 不匹配 phi55）
+        let lines = [
+            "let phi0, phi5, phi55;",
+            "phi0 = a;",
+            "phi5 = phi55 + phi5;",
+            "x = phi0 + phi55;",
+            "s = \"phi0 phi5\";",
+        ];
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for l in lines { tally_phis(l, &mut counts); }
+        for id in [0usize, 5, 55] {
+            let name = format!("phi{id}");
+            let expect: usize = lines.iter().map(|l| count_ident(l, &name)).sum();
+            assert_eq!(counts.get(&id).copied().unwrap_or(0), expect, "phi{id}");
+        }
+    }
+
+    #[test]
+    fn prune_dead_phis_removes_dead_keeps_live() {
+        let src = "let phi0, phi1;\nphi0 = 1;\nphi1 = 2;\nx = phi1;\n";
+        let out = optimize(src);
+        assert!(!out.contains("phi0"), "dead phi0 should be pruned: {out}");
+        assert!(out.contains("phi1"), "live phi1 must stay: {out}");
+    }
 
     #[test]
     fn forwards_literals_and_identifiers() {

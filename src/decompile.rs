@@ -936,6 +936,8 @@ pub struct Decompiler<'a> {
     skip_oversized: Option<usize>,
     /// 单个函数反编译失败时发占位注释并继续（`--continue-on-error`）。
     continue_on_error: bool,
+    /// 结构不配平被降级为占位壳的函数计数（render_all 结束时汇报）。
+    struct_stub_count: std::cell::Cell<usize>,
 }
 
 /// V8 14 起脚本上下文不再用 cell：`LdaCurrentScriptContextSlot` 等六条被
@@ -1141,6 +1143,7 @@ impl<'a> Decompiler<'a> {
             emit_names: std::cell::RefCell::new(None),
             skip_oversized: None,
             continue_on_error: false,
+            struct_stub_count: std::cell::Cell::new(0),
             runtime: std::cell::Cell::new(false),
 
             wrapper_sfi: std::cell::Cell::new(None),
@@ -1613,7 +1616,27 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
             if dbg_time && t.elapsed().as_secs_f32() > 0.25 {
                 eprintln!("[time] function id={id} name={name:?} elapsed={:?}", t.elapsed());
             }
+            // 逐函数结构门禁：单个函数产物括号不配平时，降级为占位壳而不是让整份文件
+            // 被全局门禁清零（真实生产包里 12735 个函数只有 ~49 个 reconstruction 不完整，
+            // 其余上万个应当照常输出）。占位带明确注释 + stderr 计数，透明降级、不静默猜。
+            let structurally_ok = crate::cli::bracket_balance(&text).is_ok();
+            let semantically_ok = crate::cli::await_yield_marked(&text);
+            let text = if structurally_ok && semantically_ok {
+                text
+            } else {
+                let emit = self.function_emit_name(id);
+                let len = self.sfi_bytecode_len(id).unwrap_or(0);
+                self.struct_stub_count.set(self.struct_stub_count.get() + 1);
+                let why = if !structurally_ok { "structural reconstruction incomplete" } else { "async/generator marking incomplete" };
+                format!("function {emit}() {{ /* [jscd] {name} (id={id}, bytecode={len}): {why}, body omitted */ }}\n")
+            };
             w.write_str(&text).map_err(|_| "write failed".to_string())?;
+        }
+        let n = self.struct_stub_count.get();
+        if n > 0 {
+            eprintln!(
+                "jscd: {n} function(s) had incomplete structural reconstruction and were emitted as stubs; the rest are intact"
+            );
         }
         Ok(())
     }
@@ -2294,7 +2317,24 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             } else {
                 ""
             };
-            let prefix = if self.is_async_fn || self.is_async { "async " } else { "" };
+            // 安全网：只要指令流里有确凿的 await 证据（13.8 的
+            // `InvokeIntrinsic [_AsyncFunctionAwait]`、老族 `Await`、或折叠后的 `__gawait`），
+            // 函数就必须是 async —— 某些形态（await 落在 try/loop 内）会让 plan_async 的
+            // 名字/形态判据漏判，body 已渲染出 await 而 header 丢了 async，产物非法。
+            let await_evidence = self.instrs.iter().enumerate().any(|(k, i)| {
+                let b = i.name.split('.').next().unwrap_or(&i.name);
+                b == "Await"
+                    || b == "__gawait"
+                    || self
+                        .call_name(k)
+                        .map(|n| {
+                            n.starts_with("AsyncFunctionAwait")
+                                || n == "AsyncFunctionEnter"
+                                || n == "CreateAsyncFunctionObject"
+                        })
+                        .unwrap_or(false)
+            });
+            let prefix = if self.is_async_fn || self.is_async || await_evidence { "async " } else { "" };
             format!("{prefix}function{star} {fname}({})", names.join(", "))
         };
         self.out.push_str(&header);
