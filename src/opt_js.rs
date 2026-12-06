@@ -68,3 +68,16 @@ mod tests {
         assert!(out.contains("exports.x"), "全局引用不许改名：{out}");
     }
 }
+
+#[cfg(test)]
+mod stub_marker_tests {
+    use super::optimize;
+    #[test]
+    fn string_stub_marker_survives_cure() {
+        // 占位标记必须是字符串语句而非注释：cure 会剥注释，字符串能存活，
+        // 用户才能在最终产物里 grep 到 `[jscd]` 找到被降级的函数。
+        let src = "function f() { \"[jscd] f (id=1): body omitted\"; }";
+        let out = optimize(src).expect("parse+optimize");
+        assert!(out.contains("[jscd]"), "stub marker must survive: {out}");
+    }
+}

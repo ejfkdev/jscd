@@ -1,23 +1,19 @@
 **jscd @VERSION@** — reverse bytenode-compiled `.jsc` (V8 code cache) back to JavaScript.
 Static parsing: no patched V8, no Node runtime, no subprocesses.
 
-### What's new in 0.3.4
+### What's new in 0.3.5
 
-- **Real production bundles now decompile successfully.** On a real Electron 37 / V8 13.8 app
-  (6.95 MB, 12,735 functions), v0.3.3 still produced 0 bytes: a handful of functions with
-  incomplete reconstruction tripped the whole-file syntax gate and discarded everything.
-  jscd now validates **each function** structurally (bracket balance) and semantically
-  (`await`/`yield` must carry `async`/generator marking); an incomplete function is emitted as a
-  clearly-commented stub while the rest are kept. That bundle now yields **12,685 intact functions**
-  (50 stubs), passes `node --check`, and the other five files are unchanged. Reported in
-  [issue #4](https://github.com/ejfkdev/jscd/issues/4).
-- **~4.7× faster on large files.** `prune_dead_phis` rescanned every line for each phi variable
-  (O(phis×lines), 272 s on a 14.5 MB output); it now tallies all phi occurrences in a single pass
-  (2.6 s). Total time on the real bundle dropped from **391 s to ~83 s**.
-- **async header safety net** for V8 13.8 shapes where `await` sits inside try/loop or class
-  methods and the async flag was missed.
-- Verified: **1,144 pass / 0 fail / 8 skip** across 32 Node lines × 36 fixtures plus **160 whole
-  scripts**, 70 cargo tests, clippy clean.
+- **Stub markers are now greppable.** v0.3.4 emitted incomplete-function stubs as comments, which
+  the cure AST layer strips — so users couldn't find them. Stubs now use a string-literal statement
+  (`function f() { "[jscd] … body omitted"; }`) that survives optimization. On the real issue #4
+  bundle the final output now contains all 50 `[jscd]` markers.
+- **~4× faster decompilation core.** Scope resolution ran the layout probe twice per scope and
+  deep-cloned scope name tables on every lookup. The cache now uses `Rc<Scope>`, and for V8 13+
+  (unambiguous layout) the redundant second probe is skipped: `render_all` **33 s → 8.6 s**,
+  byte-identical output. Ambiguous legacy layouts (e.g. V8 9.0) still probe both, matrix unchanged.
+- Real issue #4 bundle end-to-end: **391 s (v0.3.3) → 84 s (v0.3.4) → ~68 s (v0.3.5)**.
+- Verified: **1,144 pass / 0 fail / 8 skip** across 32 Node lines × 36 fixtures + **160 whole
+  scripts**, 71 cargo tests, clippy clean; the other five real files are byte-identical.
 
 ### Install
 

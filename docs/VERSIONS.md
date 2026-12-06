@@ -1749,3 +1749,38 @@ clap 的 debug_assert 直接 panic（默认 `jscd <INPUT>` 形态绕过了它）
 - 顺带修新版 cargo 的 `redundant_homepage` lint（移除 Cargo.toml 的 homepage）。
 
 注：报告人包内含第三方硬编码密钥，调试产物仅留本地、未入库、未公开。
+
+## 22. 报告人反馈 + 性能再优化（0.3.5，2026-12-06）
+
+报告人确认 v0.3.4 在其机器上 rc=0、node --check 过，并反馈三点。本轮处理：
+
+### 占位标记被 cure 剥掉（报告人 #1）
+
+v0.3.4 的占位壳用 `/* [jscd] … */` 注释，但默认管线的 cure（AST 层）会剥注释 →
+最终产物里 grep 不到 `[jscd]`，报告人以为"全重建成功了"。改用**字符串语句**标记
+`function f() { "[jscd] … body omitted"; }`：cure 保留字符串语句，标记可 grep，函数仍返回
+undefined（语义与空壳一致）。真实包最终产物现有 50 个可 grep 的 `[jscd]` 标记。
+
+### render_all 再快 4×（scope 解析）
+
+采样发现 render_all 99% 时间在 `scope_by_id`。两处修复：
+- scope 缓存改 `Rc<Scope>`，避免每次沿 outer 链解析都深克隆几百个名字字符串；
+- `read_scope` 旧实现对每个 scope 都试两个数值域起点（`read_scope_with` 跑两遍），
+  13.x+（`position_info_early`）布局确定、主起点即正确，另一起点是纯浪费且会解析垃圾。
+  对确定布局只跑主起点 → **render_all 33 s → 8.6 s**，产物逐字节一致。
+  9.0 等歧义版本（position_info_early=false）仍试两起点，矩阵不变。
+
+真实包总耗时：v0.3.3 391 s → v0.3.4 84 s → **v0.3.5 ~68 s**（render 8.6 + opt 12 + cure 47）。
+
+### 报告人其余两点的结论
+
+- **部分函数名丢失**（checkLoginStatus 等 0 命中）：这些名字在缓存的 SFI 表里本就不存在
+  （0 命中），是压缩器在编译前就改掉了；它们只作为字符串常量（导出键/错误码）存活。
+  这是 bytenode 剥源码 + 压缩改名的固有限制，非 jscd 可恢复。getUserInfo 等存活是因为
+  V8 在 SFI/ScopeInfo 里保留了名字。
+- **短路 ||/&& 被重建成 phi**（isDev 例）：语义正确但啰嗦，是已知可读性限制；
+  从 phi+分支恢复逻辑表达式是较大的控制流特性，留作后续，本轮不动以免回归。
+
+### 验证
+
+32 线 × 36 fixture 全矩阵不变；其余五个真实文件 0 占位、字节数逐一吻合；45 条 lib 单测。

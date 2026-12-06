@@ -475,7 +475,12 @@ pub fn read_scope<'a>(
     let primary = if legacy { 2 } else { 1 };
     let mut best: Option<Scope> = None;
     let mut best_score = -1i32;
-    for base in [primary, if primary == 1 { 2 } else { 1 }] {
+    // 13.x+（position_info_early）数值域布局确定，主起点即正确，无需再试另一起点
+    // （旧实现对每个 scope 都跑两遍 read_scope_with，真实包 13k scope × 2 是 render_all 大头）。
+    let unambiguous = table.scope_info.as_ref().map(|c| c.position_info_early).unwrap_or(false);
+    let alt = if primary == 1 { 2 } else { 1 };
+    for base in [primary, alt] {
+        if base == alt && unambiguous { continue; }
         if let Some(scope) = read_scope_with(cache, table, ts, scope_id, ro_map, base) {
             let named = scope.context_locals.iter().filter(|n| !n.is_empty()).count() as i32;
             let score = named + if scope.name.is_empty() { 0 } else { 1 };
@@ -907,7 +912,7 @@ pub struct Decompiler<'a> {
     layout: FamilyLayout,
     dis: Disassembler<'a>,
     ts: usize,
-    scope_cache: std::cell::RefCell<HashMap<ObjId, Scope>>,
+    scope_cache: std::cell::RefCell<HashMap<ObjId, std::rc::Rc<Scope>>>,
     /// 只读堆名表（可选）；与 `dis.ro_map` 共享同一份（13.x 的 SFI 名字也要用它）
     ro_map: Option<std::rc::Rc<RoMap>>,
     /// 字节码 → (读 acc, 写 acc)：来自版本表（codegen 从 bytecodes.h 提取）
@@ -990,7 +995,7 @@ struct FnCtx<'a, 'b> {
     instrs: Vec<Instr>,
     idx_of: HashMap<usize, usize>,
     pool: Option<ObjId>,
-    scope: Option<Scope>,
+    scope: Option<std::rc::Rc<Scope>>,
     scope_id: Option<ObjId>,
     /// 寄存器（下标 = V8 寄存器索引 >= 0）
     regs: Vec<Option<Expr>>,
@@ -1594,9 +1599,8 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
                 if let Some(len) = self.sfi_bytecode_len(id) {
                     if len > limit {
                         let emit = self.function_emit_name(id);
-                        let stub = format!(
-                            "function {emit}() {{ /* [jscd] {name} (id={id}, bytecode={len}) skipped: exceeds --skip-oversized {limit} */ }}\n"
-                        );
+                        let marker = format!("[jscd] {name} (id={id}, bytecode={len}) skipped: exceeds --skip-oversized {limit}");
+                        let stub = format!("function {emit}() {{ {}; }}\n", js_string(&marker));
                         w.write_str(&stub).map_err(|_| "write failed".to_string())?;
                         continue;
                     }
@@ -1608,8 +1612,9 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
                 Ok(text) => text,
                 Err(e) if self.continue_on_error => {
                     let emit = self.function_emit_name(id);
-                    let e = e.replace("*/", "* /").replace('\n', " ");
-                    format!("function {emit}() {{ /* [jscd] {name} (id={id}) decompile failed: {e} */ }}\n")
+                    let e = e.replace('\n', " ");
+                    let marker = format!("[jscd] {name} (id={id}) decompile failed: {e}");
+                    format!("function {emit}() {{ {}; }}\n", js_string(&marker))
                 }
                 Err(e) => return Err(e),
             };
@@ -1618,7 +1623,7 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
             }
             // 逐函数结构门禁：单个函数产物括号不配平时，降级为占位壳而不是让整份文件
             // 被全局门禁清零（真实生产包里 12735 个函数只有 ~49 个 reconstruction 不完整，
-            // 其余上万个应当照常输出）。占位带明确注释 + stderr 计数，透明降级、不静默猜。
+            // 其余上万个应当照常输出）。占位用字符串语句标记（cure 会剥注释，字符串能存活）+ stderr 计数，透明降级。
             let structurally_ok = crate::cli::bracket_balance(&text).is_ok();
             let semantically_ok = crate::cli::await_yield_marked(&text);
             let text = if structurally_ok && semantically_ok {
@@ -1628,7 +1633,8 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
                 let len = self.sfi_bytecode_len(id).unwrap_or(0);
                 self.struct_stub_count.set(self.struct_stub_count.get() + 1);
                 let why = if !structurally_ok { "structural reconstruction incomplete" } else { "async/generator marking incomplete" };
-                format!("function {emit}() {{ /* [jscd] {name} (id={id}, bytecode={len}): {why}, body omitted */ }}\n")
+                let marker = format!("[jscd] {name} (id={id}, bytecode={len}): {why}, body omitted");
+                format!("function {emit}() {{ {}; }}\n", js_string(&marker))
             };
             w.write_str(&text).map_err(|_| "write failed".to_string())?;
         }
@@ -1826,12 +1832,15 @@ var __uncompiled = new Proxy({}, { get: () => function () {} });
         None
     }
 
-    fn scope_by_id(&self, scope_id: ObjId) -> Option<Scope> {
+    fn scope_by_id(&self, scope_id: ObjId) -> Option<std::rc::Rc<Scope>> {
+        // 返回 Rc 而非深克隆：Scope 带着 context_locals（大作用域几百个名字字符串），
+        // 每次 context 槽名解析都沿 outer 链调用本函数，深克隆会克隆上百万个字符串
+        // （真实生产包 render_all 99.7% 时间耗在这里）。Rc 只 bump 引用计数。
         if let Some(s) = self.scope_cache.borrow().get(&scope_id) {
-            return Some(s.clone());
+            return Some(std::rc::Rc::clone(s));
         }
-        let s = read_scope(self.cache, self.table, self.ts, scope_id, self.ro_map.as_deref())?;
-        self.scope_cache.borrow_mut().insert(scope_id, s.clone());
+        let s = std::rc::Rc::new(read_scope(self.cache, self.table, self.ts, scope_id, self.ro_map.as_deref())?);
+        self.scope_cache.borrow_mut().insert(scope_id, std::rc::Rc::clone(&s));
         Some(s)
     }
 
@@ -1908,7 +1917,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         d: &'b Decompiler<'a>,
         sfi: ObjId,
         bca: ObjId,
-        scope: Option<Scope>,
+        scope: Option<std::rc::Rc<Scope>>,
     scope_id: Option<ObjId>,
     ) -> Result<Self, String> {
         let ba = d
